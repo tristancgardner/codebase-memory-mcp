@@ -9216,6 +9216,16 @@ TEST(cli_hook_conflict_emits_stdout_notice_issue1388) {
     ASSERT_NULL(cbm_hook_admission_notice(CBM_HOOK_ADMISSION_DAEMON_ABSENT, "codex"));
     PASS();
 }
+
+TEST(cli_hook_capacity_emits_stdout_notice) {
+    const char *capacity = cbm_hook_admission_notice(CBM_HOOK_ADMISSION_CAPACITY_REACHED, NULL);
+    ASSERT_NOT_NULL(capacity);
+    ASSERT_NOT_NULL(strstr(capacity, "systemMessage"));
+    ASSERT_NOT_NULL(strstr(capacity, "capacity reached"));
+    ASSERT_NULL(strstr(capacity, "no CBM daemon is running"));
+    ASSERT_NULL(cbm_hook_admission_notice(CBM_HOOK_ADMISSION_CAPACITY_REACHED, "codex"));
+    PASS();
+}
 #ifndef _WIN32
 /* Regression for #1387: installing over an existing setup whose hook scripts
  * are not byte-owned (manual install with a custom binary location, or a
@@ -22099,6 +22109,7 @@ SUITE(cli_b) {
     RUN_TEST(cli_new_agent_configs_use_documented_schemas);
     RUN_TEST(cli_agent_reinstall_preserves_foreign_policy_entries);
     RUN_TEST(cli_hook_conflict_emits_stdout_notice_issue1388);
+    RUN_TEST(cli_hook_capacity_emits_stdout_notice);
 #ifndef _WIN32
     RUN_TEST(cli_install_preserves_hook_entries_when_scripts_unowned_issue1387);
 #endif

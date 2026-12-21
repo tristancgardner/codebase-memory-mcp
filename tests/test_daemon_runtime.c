@@ -3467,6 +3467,70 @@ TEST(daemon_runtime_capacity_rejection_survives_daemon_close_before_hello) {
 }
 #endif
 
+TEST(daemon_runtime_request_status_reports_capacity_reached) {
+    cbm_daemon_build_identity_t identity =
+        runtime_test_identity("2.4.0", runtime_test_self_build());
+    runtime_test_fixture_t fixture;
+    cbm_daemon_runtime_hold_peer_waits_for_testing(true);
+    bool started = runtime_test_fixture_start_limited(&fixture, "status-cap", &identity, 2);
+    cbm_daemon_ipc_connection_t *slow_hello = NULL;
+    cbm_daemon_runtime_client_t *accepted = NULL;
+    cbm_daemon_runtime_connect_result_t accepted_result = {0};
+    cbm_daemon_runtime_status_t status = {0};
+    bool slow_counted = false;
+    bool accepted_ok = false;
+    bool status_active = true;
+
+    if (started) {
+        slow_hello = cbm_daemon_ipc_connect(fixture.endpoint, RUNTIME_TEST_TIMEOUT_MS);
+    }
+    if (slow_hello) {
+        slow_counted = cbm_daemon_runtime_service_wait_for_connections(
+            fixture.service, 1, RUNTIME_TEST_TIMEOUT_MS);
+        accepted = cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                     RUNTIME_TEST_TIMEOUT_MS, &accepted_result);
+    }
+    if (accepted) {
+        accepted_ok = true;
+        status_active = cbm_daemon_runtime_request_status(fixture.endpoint, &identity,
+                                                          RUNTIME_TEST_TIMEOUT_MS, &status);
+        cbm_daemon_ipc_connection_close(slow_hello);
+        slow_hello = NULL;
+        (void)cbm_daemon_runtime_client_close(accepted, RUNTIME_TEST_TIMEOUT_MS);
+        accepted = NULL;
+    }
+
+    cbm_daemon_ipc_connection_close(slow_hello);
+    runtime_test_fixture_finish(&fixture);
+    cbm_daemon_runtime_hold_peer_waits_for_testing(false);
+
+    ASSERT_TRUE(started);
+    ASSERT_TRUE(slow_counted);
+    ASSERT_TRUE(accepted_ok);
+    ASSERT_EQ(accepted_result.status, CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED);
+    ASSERT_FALSE(status_active);
+    ASSERT_TRUE(status.capacity_reached);
+    ASSERT_TRUE(status.muted_endpoint_holder_pid == 0 ||
+                status.muted_endpoint_holder_pid == runtime_test_process_id());
+    PASS();
+}
+
+TEST(daemon_runtime_accepts_256_max_clients_config) {
+    cbm_daemon_build_identity_t identity =
+        runtime_test_identity("2.4.0", runtime_test_self_build());
+    runtime_test_fixture_t fixture;
+    bool started = runtime_test_fixture_start_limited(&fixture, "cap-256", &identity, 256);
+    bool stopped = started && cbm_daemon_runtime_service_stop(fixture.service, RUNTIME_TEST_TIMEOUT_MS);
+    bool exited = stopped && cbm_daemon_runtime_service_wait_exited(fixture.service,
+                                                                    RUNTIME_TEST_TIMEOUT_MS);
+    runtime_test_fixture_finish(&fixture);
+
+    ASSERT_TRUE(started);
+    ASSERT_TRUE(stopped);
+    ASSERT_TRUE(exited);
+    PASS();
+}
+
 TEST(daemon_runtime_rejects_forged_identity_extension) {
     cbm_daemon_build_identity_t identity =
         runtime_test_identity("2.4.0", runtime_test_self_build());
@@ -5976,6 +6040,8 @@ SUITE(daemon_runtime) {
 #ifndef _WIN32
     RUN_TEST(daemon_runtime_capacity_rejection_survives_daemon_close_before_hello);
 #endif
+    RUN_TEST(daemon_runtime_request_status_reports_capacity_reached);
+    RUN_TEST(daemon_runtime_accepts_256_max_clients_config);
     RUN_TEST(daemon_runtime_rejects_forged_identity_extension);
     RUN_TEST(daemon_runtime_application_response_roundtrip_is_byte_exact);
     RUN_TEST(daemon_runtime_final_disconnect_rejects_blocked_provisional_session);

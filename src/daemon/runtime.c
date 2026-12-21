@@ -121,7 +121,7 @@ static void runtime_note_peer_image_hash(void) {}
 #endif
 
 enum {
-    RUNTIME_MAX_CLIENTS_HARD = 64,
+    RUNTIME_MAX_CLIENTS_HARD = 256,
     RUNTIME_ACCEPT_POLL_MS = 20,
     RUNTIME_WAIT_POLL_NS = 1000000,
     RUNTIME_WORKER_STACK_SIZE = 256 * 1024,
@@ -2116,7 +2116,7 @@ static void runtime_control_collect_clients_locked(cbm_daemon_runtime_service_t 
                                                    cbm_daemon_runtime_worker_t *except,
                                                    uint8_t *count_out,
                                                    uint32_t pids[CBM_DAEMON_CONTROL_CLIENT_CAP]) {
-    uint8_t count = 0U;
+    size_t count = 0U;
     for (size_t index = 0; index < service->worker_capacity; index++) {
         cbm_daemon_runtime_worker_t *candidate = &service->workers[index];
         if (!candidate->in_use || !candidate->admission_committed || candidate == except) {
@@ -2127,8 +2127,8 @@ static void runtime_control_collect_clients_locked(cbm_daemon_runtime_service_t 
         }
         count++;
     }
-    *count_out =
-        count > CBM_DAEMON_CONTROL_CLIENT_CAP ? (uint8_t)CBM_DAEMON_CONTROL_CLIENT_CAP : count;
+    *count_out = count > CBM_DAEMON_CONTROL_CLIENT_CAP ? (uint8_t)CBM_DAEMON_CONTROL_CLIENT_CAP
+                                                       : (uint8_t)count;
 }
 
 static void runtime_worker_handle_status(cbm_daemon_runtime_worker_t *worker,
@@ -3254,10 +3254,14 @@ static bool runtime_control_request_send(const cbm_daemon_ipc_endpoint_t *endpoi
                                          const cbm_daemon_build_identity_t *identity,
                                          cbm_daemon_runtime_operation_t operation,
                                          uint32_t timeout_ms, uint32_t response_size,
-                                         uint8_t **payload_out, uint64_t *muted_holder_pid_out) {
+                                         uint8_t **payload_out, uint64_t *muted_holder_pid_out,
+                                         bool *capacity_reached_out) {
     *payload_out = NULL;
     if (muted_holder_pid_out) {
         *muted_holder_pid_out = 0;
+    }
+    if (capacity_reached_out) {
+        *capacity_reached_out = false;
     }
     if (!endpoint || !identity || !identity->build_fingerprint ||
         timeout_ms == CBM_DAEMON_IPC_WAIT_FOREVER) {
@@ -3270,22 +3274,50 @@ static bool runtime_control_request_send(const cbm_daemon_ipc_endpoint_t *endpoi
         return false;
     }
     cbm_daemon_ipc_connection_t *connection = cbm_daemon_ipc_connect(endpoint, timeout_ms);
+    uint64_t peer_pid = connection ? cbm_daemon_ipc_connection_peer_pid(connection) : 0;
     bool sent =
         connection && cbm_daemon_ipc_send_frame(connection, CBM_DAEMON_FRAME_REQUEST, operation,
                                                 request, (uint32_t)sizeof(request));
+    uint32_t max_receive_size = response_size > CBM_DAEMON_RENDEZVOUS_RESPONSE_SIZE
+                                    ? response_size
+                                    : CBM_DAEMON_RENDEZVOUS_RESPONSE_SIZE;
     cbm_daemon_frame_t frame = {0};
     uint8_t *payload = NULL;
-    int received = sent ? cbm_daemon_ipc_receive_frame_bounded(connection, timeout_ms,
-                                                               response_size, &frame, &payload)
-                        : 0;
-    if (muted_holder_pid_out && sent &&
+    int received = 0;
+    if (connection) {
+        received = sent ? cbm_daemon_ipc_receive_frame_bounded(
+                              connection, timeout_ms, max_receive_size, &frame, &payload)
+                        : cbm_daemon_ipc_receive_frame_after_failed_send(
+                              connection, timeout_ms, max_receive_size, &frame, &payload);
+    }
+    if (peer_pid == 0 && connection) {
+        peer_pid = cbm_daemon_ipc_connection_peer_pid(connection);
+    }
+    bool capacity_rejected = false;
+    if (received == 1 && frame.type == CBM_DAEMON_FRAME_RESPONSE &&
+        frame.flags == CBM_DAEMON_RUNTIME_OP_HELLO &&
+        frame.length == CBM_DAEMON_RENDEZVOUS_RESPONSE_SIZE && payload) {
+        cbm_daemon_runtime_connect_result_t hello_res = {0};
+        if (runtime_hello_response_decode(payload, &hello_res) &&
+            hello_res.status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED &&
+            strstr(hello_res.message, "capacity") != NULL) {
+            capacity_rejected = true;
+            if (capacity_reached_out) {
+                *capacity_reached_out = true;
+            }
+            if (muted_holder_pid_out) {
+                *muted_holder_pid_out = peer_pid;
+            }
+        }
+    }
+    if (!capacity_rejected && muted_holder_pid_out && sent &&
         (received != 1 || (frame.type == CBM_DAEMON_FRAME_RESPONSE && frame.flags != operation))) {
         /* Connected but not served: either total silence (dead runtime), or a
          * wrong-operation reject frame (a wedged generation whose accept path
          * still answers inline while every worker slot is stuck). Both are
          * the zombie class — surface the holder's kernel-reported pid so
          * `daemon status` can name it instead of reporting "not running". */
-        *muted_holder_pid_out = cbm_daemon_ipc_connection_peer_pid(connection);
+        *muted_holder_pid_out = peer_pid;
     }
     bool valid = received == 1 && frame.type == CBM_DAEMON_FRAME_RESPONSE &&
                  frame.flags == operation && frame.length == response_size && payload &&
@@ -3315,7 +3347,8 @@ bool cbm_daemon_runtime_request_status(const cbm_daemon_ipc_endpoint_t *endpoint
     uint8_t *payload = NULL;
     if (!runtime_control_request_send(endpoint, identity, CBM_DAEMON_RUNTIME_OP_STATUS, timeout_ms,
                                       CBM_DAEMON_STATUS_RESPONSE_SIZE, &payload,
-                                      &status_out->muted_endpoint_holder_pid)) {
+                                      &status_out->muted_endpoint_holder_pid,
+                                      &status_out->capacity_reached)) {
         return false;
     }
     status_out->permanent = (payload[1] & 0x01U) != 0U;
@@ -3413,7 +3446,7 @@ bool cbm_daemon_runtime_request_stop(const cbm_daemon_ipc_endpoint_t *endpoint,
     memset(result_out, 0, sizeof(*result_out));
     uint8_t *payload = NULL;
     if (!runtime_control_request_send(endpoint, identity, CBM_DAEMON_RUNTIME_OP_STOP, timeout_ms,
-                                      CBM_DAEMON_STOP_RESPONSE_SIZE, &payload, NULL)) {
+                                      CBM_DAEMON_STOP_RESPONSE_SIZE, &payload, NULL, NULL)) {
         return false;
     }
     result_out->accepted = (payload[1] & 0x01U) != 0U;

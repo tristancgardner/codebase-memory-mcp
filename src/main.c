@@ -2060,6 +2060,21 @@ static void main_hook_report_conflicted_daemon(const char *hook_dialect) {
     }
 }
 
+static void main_hook_report_capacity_daemon(const char *hook_dialect) {
+    if (!main_hook_absent_notice_due()) {
+        return;
+    }
+    (void)fprintf(stderr, "codebase-memory-mcp: CBM daemon connection capacity reached, so "
+                          "graph augmentation is temporarily skipped until idle sessions release "
+                          "seats.\n");
+    const char *notice =
+        cbm_hook_admission_notice(CBM_HOOK_ADMISSION_CAPACITY_REACHED, hook_dialect);
+    if (notice) {
+        (void)fputs(notice, stdout);
+        (void)fflush(stdout);
+    }
+}
+
 static int main_run_hook_frontend(cbm_daemon_runtime_client_t *client, const char *hook_event,
                                   const char *hook_dialect) {
     char *input = cbm_hook_augment_read_stdin();
@@ -2607,6 +2622,18 @@ static int main_run_daemon_ctl(int argc, char **argv, const cbm_daemon_ipc_endpo
 
     if (strcmp(subcommand, "status") == 0) {
         if (!active) {
+            if (status.capacity_reached) {
+                if (status.muted_endpoint_holder_pid != 0) {
+                    printf("daemon: active (connection capacity reached) (endpoint held by pid "
+                           "%llu)\n",
+                           (unsigned long long)status.muted_endpoint_holder_pid);
+                } else {
+                    printf("daemon: active (connection capacity reached)\n");
+                }
+                printf("hint: wait for idle sessions to release seats, or close unused sessions "
+                       "before retrying.\n");
+                return EXIT_FAILURE;
+            }
             if (status.muted_endpoint_holder_pid != 0) {
                 /* Alive process, dead runtime (2026-08-29 zombie class).
                  * "not running" here sent the operator hunting through
@@ -3379,6 +3406,9 @@ int main(int argc, char **argv) {
                     (void)fprintf(stderr, "codebase-memory-mcp: %s\n", conflict_detail);
                 }
                 main_hook_report_conflicted_daemon(hook_dialect);
+            } else if (hook_connect.status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED &&
+                       strstr(hook_connect.message, "capacity") != NULL) {
+                main_hook_report_capacity_daemon(hook_dialect);
             } else {
                 main_hook_report_absent_daemon(hook_dialect);
             }

@@ -2171,6 +2171,9 @@ const char *cbm_hook_admission_notice(cbm_hook_admission_t reason, const char *h
                "active CBM daemon runs a different build than this binary (usually an update was "
                "installed while the old daemon kept running). Run `codebase-memory-mcp daemon "
                "stop`, then retry - the next command starts a matching daemon.\"}";
+    case CBM_HOOK_ADMISSION_CAPACITY_REACHED:
+        return "{\"systemMessage\":\"codebase-memory-mcp: CBM daemon connection capacity reached, "
+               "so graph augmentation is temporarily skipped until idle sessions release seats.\"}";
     default:
         return NULL;
     }

@@ -265,6 +265,7 @@ bool cbm_daemon_runtime_request_activation_shutdown(
 typedef struct {
     bool permanent;
     bool stopping;
+    bool capacity_reached;
     uint16_t committed_clients;
     uint32_t daemon_pid;
     uint8_t client_count; /* entries in client_pids, capped at the wire limit */

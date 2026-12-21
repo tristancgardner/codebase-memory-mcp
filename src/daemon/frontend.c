@@ -10,6 +10,7 @@
 #include "foundation/subprocess.h"
 #include "mcp/mcp.h"
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -59,6 +60,8 @@ enum {
     FRONTEND_MAINTENANCE_GRACE_MS =
         CBM_SUBPROCESS_MAX_CANCEL_GRACE_MS + CBM_SUBPROCESS_FORCE_SETTLE_MS + 1000,
     FRONTEND_PARTICIPANT_NAME_CAP = 64,
+    FRONTEND_DEFAULT_IDLE_UNSEAT_MS = 15 * 60 * 1000,
+    FRONTEND_MAX_IDLE_UNSEAT_MS = 24 * 60 * 60 * 1000,
 };
 
 typedef struct {
@@ -91,6 +94,7 @@ typedef struct {
     const char *active_id_str;
     cbm_daemon_runtime_application_token_t active_request_token;
     bool active_cancelled;
+    bool idle_unseated;
     bool failed;
     /* Monotonic count of fully processed queue items (responses written or
      * cancellations acknowledged). The EOF drain below watches it to tell a
@@ -345,6 +349,29 @@ static void *frontend_join_watchdog(void *opaque) {
     return NULL;
 }
 
+static uint32_t frontend_idle_unseat_timeout_ms(void) {
+    char raw[32] = {0};
+    if (!cbm_safe_getenv("CBM_IDLE_UNSEAT_MS", raw, sizeof(raw), NULL) || !raw[0]) {
+        return FRONTEND_DEFAULT_IDLE_UNSEAT_MS;
+    }
+    if (raw[0] < '0' || raw[0] > '9') {
+        return FRONTEND_DEFAULT_IDLE_UNSEAT_MS;
+    }
+    char *end = NULL;
+    errno = 0;
+    unsigned long parsed = strtoul(raw, &end, 10);
+    if (errno != 0 || !end || end == raw || *end != '\0') {
+        return FRONTEND_DEFAULT_IDLE_UNSEAT_MS;
+    }
+    if (parsed == 0UL) {
+        return 0U;
+    }
+    if (parsed > FRONTEND_MAX_IDLE_UNSEAT_MS) {
+        return FRONTEND_DEFAULT_IDLE_UNSEAT_MS;
+    }
+    return (uint32_t)parsed;
+}
+
 /* Pop and publish the active request identity under one mutex acquisition, so
  * a cancellation reader can never observe the item as neither queued nor
  * active. */
@@ -355,8 +382,15 @@ static bool frontend_pop_begin(frontend_state_t *state, frontend_item_t *item) {
         frontend_item_t *queued = &state->queue[state->head];
         cbm_daemon_runtime_application_token_t request_token =
             CBM_DAEMON_RUNTIME_APPLICATION_TOKEN_INVALID;
-        bool token_ready = queued->cancelled || cbm_daemon_runtime_client_application_token_reserve(
-                                                    state->client, &request_token);
+        bool token_ready = false;
+        if (queued->cancelled) {
+            token_ready = true;
+        } else if (state->client == NULL && state->idle_unseated) {
+            token_ready = true;
+        } else if (state->client != NULL) {
+            token_ready = cbm_daemon_runtime_client_application_token_reserve(state->client,
+                                                                              &request_token);
+        }
         if (!token_ready) {
             state->failed = true;
             state->stopping = true;
@@ -569,7 +603,7 @@ static bool frontend_recover_client(frontend_state_t *state, frontend_item_t *it
     }
 
     cbm_mutex_lock(&state->mutex);
-    if (state->stopping || !state->client) {
+    if (state->stopping || (!state->client && !state->idle_unseated)) {
         cbm_mutex_unlock(&state->mutex);
         return false;
     }
@@ -604,6 +638,7 @@ static bool frontend_recover_client(frontend_state_t *state, frontend_item_t *it
     }
     if (usable) {
         state->client = replacement;
+        state->idle_unseated = false;
         if (!cancelled) {
             state->active_request_token = replacement_token;
             item->request_token = replacement_token;
@@ -628,11 +663,30 @@ static void frontend_response_reset(uint8_t **response, uint32_t *response_lengt
 
 static void *frontend_worker(void *opaque) {
     frontend_state_t *state = opaque;
+    const uint32_t idle_unseat_ms = frontend_idle_unseat_timeout_ms();
+    uint64_t last_activity_ms = cbm_now_ms();
     for (;;) {
         frontend_item_t item = {0};
         if (!frontend_pop_begin(state, &item)) {
             if (frontend_should_stop(state)) {
                 break;
+            }
+            uint64_t now_ms = cbm_now_ms();
+            if (idle_unseat_ms > 0U && now_ms >= last_activity_ms &&
+                now_ms - last_activity_ms >= idle_unseat_ms) {
+                cbm_daemon_runtime_client_t *idle_client = NULL;
+                cbm_mutex_lock(&state->mutex);
+                if (!state->stopping && !state->failed && !state->in_request && state->count == 0 &&
+                    state->client != NULL) {
+                    idle_client = state->client;
+                    state->client = NULL;
+                    state->idle_unseated = true;
+                }
+                cbm_mutex_unlock(&state->mutex);
+                if (idle_client) {
+                    (void)cbm_daemon_runtime_client_close(idle_client, FRONTEND_CLOSE_TIMEOUT_MS);
+                    last_activity_ms = cbm_now_ms();
+                }
             }
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
             atomic_fetch_add_explicit(&frontend_test_worker_idle_count, 1, memory_order_release);
@@ -648,10 +702,19 @@ static void *frontend_worker(void *opaque) {
         } else {
             bool request_sent = false;
             cbm_daemon_runtime_application_status_t status =
-                cbm_daemon_application_client_mcp_tagged(
+                CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR;
+            cbm_mutex_lock(&state->mutex);
+            bool has_client = state->client != NULL;
+            cbm_mutex_unlock(&state->mutex);
+            bool need_recover = !has_client;
+            if (has_client) {
+                status = cbm_daemon_application_client_mcp_tagged(
                     state->client, item.request_token, item.message, &response, &response_length,
                     &request_sent, FRONTEND_REQUEST_TIMEOUT_MS);
-            if (status == CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR && !request_sent) {
+                need_recover =
+                    status == CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR && !request_sent;
+            }
+            if (need_recover) {
                 frontend_response_reset(&response, &response_length);
                 bool cancelled = false;
                 if (frontend_recover_client(state, &item, &cancelled)) {
@@ -681,6 +744,7 @@ static void *frontend_worker(void *opaque) {
         frontend_end_request(state, failed && !expected_stop);
         frontend_item_free(&item);
         atomic_fetch_add_explicit(&state->completed_items, 1, memory_order_release);
+        last_activity_ms = cbm_now_ms();
         if (failed) {
             if (!expected_stop) {
                 /* Recovery was unsafe or the one safe retry failed. Immediate
